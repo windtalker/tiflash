@@ -136,11 +136,52 @@ struct TiDBConvertToString
             col_null_map_to = ColumnUInt8::create(size, 0);
             vec_null_map_to = &col_null_map_to->getData();
         }
-        bool need_padding = tp.tp() == TiDB::TypeString && tp.flen() > 0 && tp.collate() == TiDB::ITiDBCollator::BINARY;
-
+        const bool binary
+            = tp.charset() == "binary" || (tp.charset().empty() && tp.collate() == TiDB::ITiDBCollator::BINARY);
+        const bool need_padding = tp.tp() == TiDB::TypeString && tp.flen() > 0 && binary;
+        const auto limit = context.getDAGContext()->getMaxAllowedPacket();
         String padding_string;
-        if (need_padding)
-            padding_string.resize(tp.flen(), 0);
+        const auto write_value = [&](WriteBuffer & buffer, const char * data, size_t length, size_t row) {
+            if (tp.has_flen() && tp.flen() >= 0 && length > static_cast<size_t>(tp.flen()))
+            {
+                size_t keep = tp.flen();
+                if constexpr (std::is_same_v<FromDataType, DataTypeString>)
+                {
+                    if (!binary)
+                        keep = charLengthToByteLengthFromUTF8(data, length, keep);
+                }
+                if (keep < length)
+                {
+                    // ProduceStrWithSpecifiedTp exempts trailing whitespace for CHAR and VARCHAR.
+                    // Explicit CAST AS CHAR is encoded as TypeVarString and has no such exemption.
+                    const bool spaces = !binary && (tp.tp() == TiDB::TypeString || tp.tp() == TiDB::TypeVarchar)
+                        && std::string_view(data + keep, length - keep).find_first_not_of(" \t\r\n")
+                            == std::string_view::npos;
+                    if (!spaces)
+                        context.getDAGContext()->handleTruncateError("Data Too Long");
+                    else if (tp.tp() == TiDB::TypeVarchar)
+                        context.getDAGContext()->appendWarning("Data truncated");
+                    length = keep;
+                }
+            }
+            if (need_padding && length < static_cast<size_t>(tp.flen()))
+            {
+                if (limit && static_cast<UInt64>(tp.flen()) > *limit)
+                {
+                    context.getDAGContext()->handleTruncateError("cast_as_binary exceeds max_allowed_packet");
+                    if constexpr (return_nullable)
+                        (*vec_null_map_to)[row] = 1;
+                    return;
+                }
+                const auto padding = tp.flen() - length;
+                if (padding_string.size() < padding)
+                    padding_string.resize(padding, 0);
+                buffer.write(data, length);
+                buffer.write(padding_string.data(), padding);
+            }
+            else
+                buffer.write(data, length);
+        };
 
         const auto & col_with_type_and_name = block.getByPosition(arguments[0]);
         const auto & type = static_cast<const FromDataType &>(*col_with_type_and_name.type);
@@ -165,23 +206,11 @@ struct TiDBConvertToString
             for (size_t i = 0; i < size; i++)
             {
                 size_t next_offset = (*offsets_from)[i];
-                size_t org_length = next_offset - current_offset - 1;
-                size_t byte_length = org_length;
-                if (tp.flen() >= 0)
-                {
-                    byte_length = tp.flen();
-                    if (tp.charset() == "utf8" || tp.charset() == "utf8mb4")
-                        byte_length = charLengthToByteLengthFromUTF8(
-                            reinterpret_cast<const char *>(&(*data_from)[current_offset]),
-                            org_length,
-                            byte_length);
-                    byte_length = std::min(byte_length, org_length);
-                }
-                if (byte_length < org_length)
-                    context.getDAGContext()->handleTruncateError("Data Too Long");
-                write_buffer.write(reinterpret_cast<const char *>(&(*data_from)[current_offset]), byte_length);
-                if (need_padding && byte_length < static_cast<size_t>(tp.flen()))
-                    write_buffer.write(padding_string.data(), tp.flen() - byte_length);
+                write_value(
+                    write_buffer,
+                    reinterpret_cast<const char *>(&(*data_from)[current_offset]),
+                    next_offset - current_offset - 1,
+                    i);
                 writeChar(0, write_buffer);
                 offsets_to[i] = write_buffer.count();
                 current_offset = next_offset;
@@ -207,14 +236,11 @@ struct TiDBConvertToString
             {
                 WriteBufferFromVector<ColumnString::Chars_t> element_write_buffer(container_per_element);
                 FormatImpl<FromDataType>::execute(vec_from[i], element_write_buffer, &type, nullptr);
-                size_t byte_length = element_write_buffer.count();
-                if (tp.flen() >= 0)
-                    byte_length = std::min(byte_length, tp.flen());
-                if (byte_length < element_write_buffer.count())
-                    context.getDAGContext()->handleTruncateError("Data Too Long");
-                write_buffer.write(reinterpret_cast<char *>(container_per_element.data()), byte_length);
-                if (need_padding && byte_length < static_cast<size_t>(tp.flen()))
-                    write_buffer.write(padding_string.data(), tp.flen() - byte_length);
+                write_value(
+                    write_buffer,
+                    reinterpret_cast<const char *>(container_per_element.data()),
+                    element_write_buffer.count(),
+                    i);
                 writeChar(0, write_buffer);
                 offsets_to[i] = write_buffer.count();
             }
@@ -234,9 +260,9 @@ struct TiDBConvertToString
                 data_to.resize(size * length);
                 container_per_element.resize(length);
             }
-            if constexpr (std::is_same_v<FromDataType, DataTypeMyDateTime>)
+            else if constexpr (std::is_same_v<FromDataType, DataTypeMyDateTime>)
             {
-                auto length = strlen("YYYY-MM-DD hh:mm:ss") + 1 + (type.getFraction() ? 0 : 1 + type.getFraction());
+                auto length = strlen("YYYY-MM-DD hh:mm:ss") + 1 + (type.getFraction() ? 1 + type.getFraction() : 0);
                 data_to.resize(size * length);
                 container_per_element.resize(length);
             }
@@ -260,14 +286,11 @@ struct TiDBConvertToString
                 {
                     FormatImpl<FromDataType>::execute(vec_from[i], element_write_buffer, &type, nullptr);
                 }
-                size_t byte_length = element_write_buffer.count();
-                if (tp.flen() >= 0)
-                    byte_length = std::min(byte_length, tp.flen());
-                if (byte_length < element_write_buffer.count())
-                    context.getDAGContext()->handleTruncateError("Data Too Long");
-                write_buffer.write(reinterpret_cast<char *>(container_per_element.data()), byte_length);
-                if (need_padding && byte_length < static_cast<size_t>(tp.flen()))
-                    write_buffer.write(padding_string.data(), tp.flen() - byte_length);
+                write_value(
+                    write_buffer,
+                    reinterpret_cast<const char *>(container_per_element.data()),
+                    element_write_buffer.count(),
+                    i);
                 writeChar(0, write_buffer);
                 offsets_to[i] = write_buffer.count();
             }

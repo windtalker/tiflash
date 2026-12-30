@@ -434,6 +434,7 @@ protected:
 TEST_F(StrictCast, Constants)
 {
     auto text = createConstColumn<String>(3, "12");
+    ASSERT_COLUMN_EQ(text, cast(createConstColumn<Int64>(3, 12), DataTypeString::getDefaultName()));
     ASSERT_COLUMN_EQ(createConstColumn<Int64>(3, 12), cast(text, "Int64"));
     ASSERT_COLUMN_EQ(createConstColumn<Float64>(3, 12), cast(text, "Float64"));
     ASSERT_COLUMN_EQ(createConstColumn<Decimal32>(std::make_tuple(4, 1), 3, {"12.0"}), cast(text, "Decimal(4,1)"));
@@ -547,6 +548,10 @@ TEST_F(StrictCast, DecimalWordLimit)
     policy(loose_mode, loose_flags);
     const auto decimals = cast(input, "Decimal(4,1)");
     ASSERT_COLUMN_EQ(createColumn<Decimal32>(std::make_tuple(4, 1), {"4.0", "0.0", "0.0", "0.8"}), decimals);
+    // TiFlash keeps the declared scale even when MyDecimal discards the fraction on overflow.
+    ASSERT_COLUMN_EQ(
+        createColumn<String>({"4.0", "0.0", "0.0", "0.8"}),
+        cast(decimals, DataTypeString::getDefaultName()));
 }
 
 TEST_F(StrictCast, DecimalLimitsAndUnsigned)
@@ -667,6 +672,74 @@ TEST_F(StrictCast, NullAndMaskedRows)
     function->executeWithMask(block, {0, 1}, 2, IColumn::Filter{0, 1});
     ASSERT_COLUMN_EQ(createColumn<Float64>({0, 3}), block.getByPosition(2));
     EXPECT_THROW(function->executeWithMask(block, {0, 1}, 2, IColumn::Filter{1, 0}), TiFlashException);
+}
+
+TEST_F(StrictCast, StringLengthAndBinaryPadding)
+{
+    const auto target = DataTypeString::getNullableDefaultName();
+    const auto nonnull = DataTypeString::getDefaultName();
+    tipb::FieldType tp;
+    tp.set_tp(TiDB::TypeVarString);
+    tp.set_charset("utf8mb4");
+    tp.set_flen(1);
+    ASSERT_COLUMN_EQ(
+        createColumn<Nullable<String>>({"你", {}}),
+        cast(createColumn<Nullable<String>>({"你", {}}), target, tp));
+    EXPECT_THROW(cast(createConstColumn<String>(2, "a "), nonnull, tp), TiFlashException);
+    for (const auto & input : ColumnsWithTypeAndName{
+             createColumn<String>({"23"}),
+             createColumn<Int64>({23}),
+             createColumn<Float64>({2.3}),
+             createColumn<Decimal32>(std::make_tuple(4, 1), {"2.3"}),
+             createDateTimeColumn({{{2024, 1, 2, 3, 4, 5, 0}}}, 0)})
+    {
+        policy(strict_mode, insert);
+        EXPECT_THROW(cast(input, target, tp), TiFlashException);
+        policy(loose_mode, loose_flags);
+        ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({"2"}), cast(input, target, tp));
+    }
+    ASSERT_COLUMN_EQ(createColumn<String>({"你"}), cast(createColumn<String>({"你好"}), nonnull, tp));
+    tp.set_tp(TiDB::TypeVarchar);
+    policy(strict_mode, insert);
+    ASSERT_COLUMN_EQ(createColumn<String>({"a"}), cast(createColumn<String>({"a "}), nonnull, tp));
+    EXPECT_EQ(getDAGContext().getWarningCount(), 1);
+    tp.set_tp(TiDB::TypeString);
+    tp.set_collate(TiDB::ITiDBCollator::BINARY);
+    tp.set_charset("binary");
+    policy(strict_mode, insert);
+    auto input = createColumn<Nullable<String>>({"x", {}});
+    tp.set_flen(8192);
+    String padded = "x";
+    padded.resize(8192, 0);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({padded, {}}), cast(input, target, tp));
+    tp.set_flen(8193);
+    EXPECT_THROW(cast(input, target, tp), TiFlashException);
+    policy(loose_mode, loose_flags);
+    ASSERT_COLUMN_EQ(createColumn<Nullable<String>>({{}, {}}), cast(input, target, tp));
+}
+
+TEST_F(StrictCast, VectorOutputMetadata)
+{
+    auto input = createColumn<Array>(std::make_tuple(std::make_shared<DataTypeFloat32>()), {Array{1.0, 2.0}}, "v");
+    Block block({input});
+    DAGExpressionAnalyzer analyzer(block, *context);
+    ExpressionActionsChain chain;
+    auto & step = analyzer.initAndGetLastStep(chain);
+    auto expr = columnsToTiPBExpr("cast_vector_float32_as_string", {0}, {input}, nullptr, "");
+    expr.mutable_field_type()->set_tp(TiDB::TypeVarString);
+    expr.mutable_field_type()->set_flen(1);
+    const auto narrow = DAGExpressionAnalyzerHelper::buildFunction(&analyzer, expr, step.actions);
+    expr.mutable_field_type()->set_flen(5);
+    const auto wide = DAGExpressionAnalyzerHelper::buildFunction(&analyzer, expr, step.actions);
+    ASSERT_NE(narrow, wide);
+    step.required_output = {narrow, wide};
+    chain.finalize();
+    Block strict = block;
+    EXPECT_THROW(step.actions->execute(strict), TiFlashException);
+    policy(loose_mode, loose_flags);
+    step.actions->execute(block);
+    ASSERT_COLUMN_EQ(createColumn<String>({"["}), block.getByName(narrow));
+    ASSERT_COLUMN_EQ(createColumn<String>({"[1,2]"}), block.getByName(wide));
 }
 
 TEST_F(TestTidbConversion, castIntAsInt)
