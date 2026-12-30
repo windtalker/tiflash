@@ -48,6 +48,7 @@
 #include <Functions/IFunction.h>
 #include <Functions/castTypeToEither.h>
 #include <IO/Buffer/ReadBufferFromMemory.h>
+#include <IO/Buffer/WriteBufferFromString.h>
 #include <IO/Buffer/WriteBufferFromVector.h>
 #include <IO/Operators.h>
 #include <IO/parseDateTimeBestEffort.h>
@@ -66,6 +67,7 @@ namespace DB
 {
 namespace TiDBCast
 {
+MyDateTime roundTime(MyDateTime value, int fsp);
 UInt64 parseInteger(StringRef input, bool to_unsigned, bool in_union, DAGContext & dag);
 Float64 parseReal(StringRef input, DAGContext & dag);
 Int256 negativeIntToUnsignedDecimal(Int64 value, PrecType precision, ScaleType scale, DAGContext & dag);
@@ -422,7 +424,7 @@ struct TiDBConvertToInteger
                 }
                 else
                 {
-                    MyDateTime date_time(vec_from[i]);
+                    const auto date_time = TiDBCast::roundTime(MyDateTime(vec_from[i]), 0);
                     vec_to[i] = date_time.year * 10000000000ULL + date_time.month * 100000000ULL
                         + date_time.day * 1000000 + date_time.hour * 10000 + date_time.minute * 100 + date_time.second;
                 }
@@ -1039,7 +1041,7 @@ public:
         size_t result,
         bool,
         const tipb::FieldType &,
-        const Context &)
+        const Context & context)
     {
         size_t size = block.getByPosition(arguments[0]).column->size();
         auto col_to = ColumnUInt64::create(size, 0);
@@ -1064,46 +1066,82 @@ public:
             col_null_map_to = ColumnUInt8::create(size, 0);
             vec_null_map_to = &col_null_map_to->getData();
         }
-        if constexpr (std::is_same_v<FromDataType, DataTypeString>)
-        {
-            // cast string as time
-            const auto & col_with_type_and_name = block.getByPosition(arguments[0]);
-            const auto * col_from = checkAndGetColumn<ColumnString>(col_with_type_and_name.column.get());
-            const ColumnString::Chars_t * chars = &col_from->getChars();
-            const ColumnString::Offsets * offsets = &col_from->getOffsets();
+        auto & dag = *context.getDAGContext();
+        const bool allow_zero_in_date = dag.allowZeroInDate();
+        const bool allow_invalid_date = dag.allowInvalidDate();
+        const auto invalid = [&](size_t row) {
+            dag.handleInvalidTime("Invalid time value in CAST", Errors::Types::WrongValue);
+            if constexpr (return_nullable)
+                (*vec_null_map_to)[row] = 1;
+        };
+        const auto store = [&](size_t row, const MyDateTime & datetime) {
+            if (!datetime.isValid(allow_zero_in_date, allow_invalid_date))
+            {
+                invalid(row);
+                return;
+            }
+            if constexpr (std::is_same_v<ToDataType, DataTypeMyDate>)
+                vec_to[row] = MyDate(datetime.year, datetime.month, datetime.day).toPackedUInt();
+            else
+                vec_to[row] = datetime.toPackedUInt();
+        };
 
-            size_t current_offset = 0;
+        if constexpr (
+            std::is_same_v<FromDataType, DataTypeString> || std::is_floating_point_v<FromFieldType>
+            || IsDecimal<FromFieldType>)
+        {
+            // Reject out-of-range components before packing can wrap month 13 into the next year.
+            const CheckTimeFunc check_range
+                = [](Int32 year, Int32 month, Int32 day, Int32 hour, Int32 minute, Int32 second) {
+                      return year >= 0 && year <= 9999 && month >= 0 && month <= 12 && day >= 0 && day <= 31
+                          && hour >= 0 && hour < 24 && minute >= 0 && minute < 60 && second >= 0 && second < 60;
+                  };
+            constexpr bool from_string = std::is_same_v<FromDataType, DataTypeString>;
+            const auto & column = *col_with_type_and_name.column;
             for (size_t i = 0; i < size; ++i)
             {
-                size_t next_offset = (*offsets)[i];
-                size_t string_size = next_offset - current_offset - 1;
-                StringRef string_ref(&(*chars)[current_offset], string_size);
-                String string_value = string_ref.toString();
-
-                Field packed_uint_value = parseMyDateTime(string_value, to_fsp, checkTimeValidAllowMonthAndDayZero);
-
-                if (packed_uint_value.isNull())
-                {
-                    // Fill NULL if cannot parse
-                    (*vec_null_map_to)[i] = 1;
-                    vec_to[i] = 0;
-                    current_offset = next_offset;
-                    continue;
-                }
-
-                UInt64 packed_uint = packed_uint_value.template safeGet<UInt64>();
-                MyDateTime datetime(packed_uint);
-                if constexpr (std::is_same_v<ToDataType, DataTypeMyDate>)
-                {
-                    MyDate date(datetime.year, datetime.month, datetime.day);
-                    vec_to[i] = date.toPackedUInt();
-                }
+                String text;
+                if constexpr (from_string)
+                    text = column.getDataAt(i).toString();
+                else if constexpr (IsDecimal<FromFieldType>)
+                    text = static_cast<const ColumnDecimal<FromFieldType> &>(column).getData()[i].toString(
+                        type.getScale());
                 else
                 {
-                    vec_to[i] = packed_uint;
+                    const auto value = static_cast<const ColumnVector<FromFieldType> &>(column).getData()[i];
+                    if (value == 0)
+                        continue;
+                    if (!std::isfinite(value) || value < 0 || value >= 1e14)
+                    {
+                        invalid(i);
+                        continue;
+                    }
+                    WriteBufferFromOwnString buffer;
+                    writeFloatTextNoExp(static_cast<Float64>(value), buffer);
+                    text = buffer.str();
                 }
 
-                current_offset = next_offset;
+                DateTimeParseStatus status;
+                const auto [parsed, is_date] = parseMyDateTimeAndJudgeIsDate(
+                    text,
+                    to_fsp,
+                    check_range,
+                    !from_string,
+                    allow_invalid_date,
+                    &status);
+                // TiDB's parseDatetime appends ErrTruncatedWrongValue even for strict writes.
+                for (UInt8 warning = 0; warning < status.truncation_warnings; ++warning)
+                    dag.appendWarning("Truncated incorrect datetime value: '?'", 1292);
+                if (status.missing_integer)
+                    throw TiFlashException("Expected integer in compact datetime", Errors::Types::WrongValue);
+                // Only builtinCastStringAsTimeSig applies NO_ZERO_DATE to the all-zero result.
+                if (parsed.isNull()
+                    || (from_string && parsed.safeGet<UInt64>() == 0 && dag.hasSQLMode(TiDBSQLMode::NO_ZERO_DATE)))
+                {
+                    invalid(i);
+                    continue;
+                }
+                store(i, MyDateTime(parsed.safeGet<UInt64>()));
             }
         }
         else if constexpr (
@@ -1116,6 +1154,13 @@ public:
             for (size_t i = 0; i < size; ++i)
             {
                 MyDateTime datetime(vec_from[i]);
+                // Time.Convert preserves a stored value when only its fractional precision changes.
+                if (!std::is_same_v<FromDataType, ToDataType>
+                    && !datetime.isValid(allow_zero_in_date, allow_invalid_date))
+                {
+                    invalid(i);
+                    continue;
+                }
 
                 if constexpr (std::is_same_v<ToDataType, DataTypeMyDate>)
                 {
@@ -1124,33 +1169,11 @@ public:
                 }
                 else
                 {
-                    int from_fsp = 0;
-                    if constexpr (std::is_same_v<FromDataType, DataTypeMyDateTime>)
-                    {
-                        const auto & from_type = static_cast<const DataTypeMyDateTime &>(type);
-                        from_fsp = from_type.getFraction();
-                    }
-                    UInt32 micro_second = datetime.micro_second;
-                    UInt64 packed_uint = vec_from[i];
-                    if (to_fsp < from_fsp)
-                    {
-                        micro_second = micro_second / std::pow(10, 6 - to_fsp - 1);
-                        micro_second = (micro_second + 5) / 10;
-                        // Overflow
-                        if (micro_second >= std::pow(10, to_fsp))
-                        {
-                            static const auto & lut = DateLUT::instance("UTC");
-                            datetime.micro_second = 0;
-                            packed_uint = datetime.toPackedUInt();
-                            packed_uint = AddSecondsImpl::execute(packed_uint, 1, lut);
-                        }
-                        else
-                        {
-                            datetime.micro_second = micro_second * std::pow(10, 6 - to_fsp);
-                            packed_uint = datetime.toPackedUInt();
-                        }
-                    }
-                    vec_to[i] = packed_uint;
+                    const auto rounded = TiDBCast::roundTime(datetime, to_fsp);
+                    // TiFlash datetime formatters require a four-digit year.
+                    if (rounded.year > 9999)
+                        throw TiFlashException("Datetime overflow while rounding time", Errors::Types::WrongValue);
+                    vec_to[i] = rounded.toPackedUInt();
                 }
             }
         }
@@ -1162,99 +1185,21 @@ public:
 
             const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
 
+            // Older requests omit sql_mode and relied on the integer cast returning NULL for zero.
+            // With an explicit mode (including 0), preserve zero and let DATE() apply its own rules.
+            const bool legacy_zero = !dag.hasSQLMode();
             for (size_t i = 0; i < size; ++i)
             {
+                if (return_nullable && legacy_zero && vec_from[i] == 0)
+                {
+                    (*vec_null_map_to)[i] = 1;
+                    continue;
+                }
                 MyDateTime datetime(0, 0, 0, 0, 0, 0, 0);
-                bool is_null = numberToDateTime(vec_from[i], datetime, false);
-
-                if (is_null)
-                {
-                    (*vec_null_map_to)[i] = 1;
-                    vec_to[i] = 0;
-                    continue;
-                }
-
-                if constexpr (std::is_same_v<ToDataType, DataTypeMyDate>)
-                {
-                    MyDate date(datetime.year, datetime.month, datetime.day);
-                    vec_to[i] = date.toPackedUInt();
-                }
+                if (numberToDateTime(vec_from[i], datetime, true, allow_invalid_date))
+                    invalid(i);
                 else
-                {
-                    vec_to[i] = datetime.toPackedUInt();
-                }
-                (*vec_null_map_to)[i] = is_null;
-            }
-        }
-        else if constexpr (std::is_floating_point_v<FromFieldType>)
-        {
-            // cast float as time
-            // MySQL compatibility: 0 should not be converted to null, see TiDB#11203
-            assert(return_nullable);
-            const ColumnVector<FromFieldType> * col_from
-                = checkAndGetColumn<ColumnVector<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
-
-            const typename ColumnVector<FromFieldType>::Container & vec_from = col_from->getData();
-
-            for (size_t i = 0; i < size; ++i)
-            {
-                Float64 value = vec_from[i];
-                // Convert to string and then parse to time
-                String value_str = toString(value);
-
-                Field packed_uint_value = parseMyDateTimeFromFloat(value_str, to_fsp, noNeedCheckTime);
-
-                if (packed_uint_value.isNull())
-                {
-                    // Fill NULL if cannot parse
-                    (*vec_null_map_to)[i] = 1;
-                    vec_to[i] = 0;
-                    continue;
-                }
-
-                UInt64 packed_uint = packed_uint_value.template safeGet<UInt64>();
-                MyDateTime datetime(packed_uint);
-                if constexpr (std::is_same_v<ToDataType, DataTypeMyDate>)
-                {
-                    MyDate date(datetime.year, datetime.month, datetime.day);
-                    vec_to[i] = date.toPackedUInt();
-                }
-                else
-                {
-                    vec_to[i] = packed_uint;
-                }
-            }
-        }
-        else if constexpr (IsDecimal<FromFieldType>)
-        {
-            const auto * col_from
-                = checkAndGetColumn<ColumnDecimal<FromFieldType>>(block.getByPosition(arguments[0]).column.get());
-            const typename ColumnDecimal<FromFieldType>::Container & vec_from = col_from->getData();
-
-
-            for (size_t i = 0; i < size; i++)
-            {
-                String value_str = vec_from[i].toString(type.getScale());
-
-                Field value = parseMyDateTimeFromFloat(value_str, to_fsp, noNeedCheckTime);
-
-                if (value.getType() == Field::Types::Null)
-                {
-                    (*vec_null_map_to)[i] = 1;
-                    vec_to[i] = 0;
-                    continue;
-                }
-
-                MyDateTime datetime(value.template safeGet<UInt64>());
-                if constexpr (std::is_same_v<ToDataType, DataTypeMyDate>)
-                {
-                    MyDate date(datetime.year, datetime.month, datetime.day);
-                    vec_to[i] = date.toPackedUInt();
-                }
-                else
-                {
-                    vec_to[i] = datetime.toPackedUInt();
-                }
+                    store(i, datetime);
             }
         }
         else
@@ -1270,15 +1215,6 @@ public:
             block.getByPosition(result).column = ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
         else
             block.getByPosition(result).column = std::move(col_to);
-    }
-
-private:
-    template <typename T>
-    static void handleInvalidTime(const Context & context, const T & value)
-    {
-        context.getDAGContext()->handleInvalidTime(
-            fmt::format("Invalid time value: '{}'", value),
-            Errors::Types::WrongValue);
     }
 };
 
@@ -1469,7 +1405,20 @@ public:
         if (argument_types[0]->isNullable() && !return_type->isNullable())
             return true;
         const auto * dag = context.getDAGContext();
-        return !dag || dag->canThrowOnTruncate();
+        if (!dag || dag->canThrowOnTruncate())
+            return true;
+        const auto source = removeNullable(argument_types[0]);
+        // Missing required digits in a compact datetime can fail even on a loose write.
+        if (source->isString())
+            return removeNullable(return_type)->isMyDateOrMyDateTime();
+        // Time.RoundFrac can fail unconditionally when an invalid stored date would carry into the next day.
+        const auto * datetime = checkAndGetDataType<DataTypeMyDateTime>(source.get());
+        if (!datetime || !datetime->getFraction())
+            return false;
+        const auto target = removeNullable(return_type);
+        if (const auto * to_datetime = checkAndGetDataType<DataTypeMyDateTime>(target.get()))
+            return to_datetime->getFraction() < datetime->getFraction();
+        return target->getTypeId() == TypeIndex::Int64 || target->getTypeId() == TypeIndex::UInt64;
     }
 
     using WrapperType

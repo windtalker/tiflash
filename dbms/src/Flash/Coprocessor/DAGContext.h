@@ -564,7 +564,7 @@ private:
     void initSQLSettings();
     void initOutputInfo();
     tipb::EncodeType analyzeDAGEncodeType() const;
-    void handleTruncateErrorInternal(const String & msg);
+    void handleTruncateErrorInternal(const String & msg, int32_t warning_code = 0);
 
 private:
     std::shared_ptr<ProcessListEntry> process_list_entry;

@@ -422,13 +422,13 @@ bool DAGContext::canThrowOnDivisionByZero() const
     return divisionByZeroAction(*this) == DivisionByZeroAction::Throw;
 }
 
-void DAGContext::handleTruncateErrorInternal(const String & msg)
+void DAGContext::handleTruncateErrorInternal(const String & msg, int32_t warning_code)
 {
     if (hasFlag(TiDBSQLFlags::IGNORE_TRUNCATE))
         return;
     if (canThrowOnTruncate())
         throw TiFlashException(msg, Errors::Types::Truncated);
-    appendWarning(msg);
+    appendWarning(msg, warning_code);
 }
 
 void DAGContext::handleTruncateError(const String & msg)
@@ -458,12 +458,13 @@ void DAGContext::handleDivisionByZero()
 
 void DAGContext::handleInvalidTime(const String & msg, const TiFlashError & error)
 {
-    if (!(error.is(Errors::Types::WrongValue) || error.is(Errors::Types::Truncated)))
+    const bool wrong_value = error.is(Errors::Types::WrongValue);
+    if (!wrong_value && !error.is(Errors::Types::Truncated))
     {
         throw TiFlashException(msg, error);
     }
-    // TiDB resolves these errors through the truncation policy, including for INSERT IGNORE.
-    handleTruncateError(msg);
+    // TiDB's types.ErrWrongValue uses ER_TRUNCATED_WRONG_VALUE for invalid times.
+    handleTruncateErrorInternal("Truncate error " + msg, wrong_value ? 1292 : 0);
 }
 
 void DAGContext::appendWarning(const String & msg, int32_t code)

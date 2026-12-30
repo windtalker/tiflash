@@ -146,6 +146,9 @@ struct MyDateTime : public MyTimeBase
 
     String toString(int fsp) const;
 
+    /// Advance to the next whole second. The caller must validate the date before crossing midnight.
+    void carryFractionalSecond();
+
     MyDuration convertToMyDuration(int fsp);
 
     static MyDateTime getSystemDateTimeByTimezone(const TimezoneInfo &, UInt8 fsp);
@@ -169,7 +172,7 @@ struct MyDate : public MyTimeBase
     }
 };
 
-bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate = true);
+bool numberToDateTime(Int64 number, MyDateTime & result, bool allowZeroDate = true, bool allowInvalidDate = false);
 
 struct MyDateTimeFormatter
 {
@@ -217,11 +220,22 @@ Field parseMyDateTimeFromFloat(
     const String & str,
     int8_t fsp = DefaultFsp,
     CheckTimeFunc checkTimeFunc = DefaultCheckTimeFunc);
+
+/// CAST needs the warnings even if parsing later fails. An unhandled fmt.Sscanf
+/// error in TiDB is fatal regardless of the statement's truncation policy.
+struct DateTimeParseStatus
+{
+    UInt8 truncation_warnings = 0;
+    bool missing_integer = false;
+};
+
 std::pair<Field, bool> parseMyDateTimeAndJudgeIsDate(
     const String & str,
     int8_t fsp = DefaultFsp,
     CheckTimeFunc checkTimeFunc = DefaultCheckTimeFunc,
-    bool isFloat = DefaultIsFloat);
+    bool isFloat = DefaultIsFloat,
+    bool allowInvalidDate = false,
+    DateTimeParseStatus * status = nullptr);
 
 Field parseMyDuration(const String & str, int8_t fsp = DefaultFsp);
 
